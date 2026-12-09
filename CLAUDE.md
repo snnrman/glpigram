@@ -98,9 +98,12 @@ categories or reclassify existing tickets. IDs are installation-specific and are
 never created automatically by starting the bot. Submission and correction verify
 the current ID and normalized leaf name, rejecting deleted/mismatched categories.
 
-The new flow is description -> urgency -> attachments -> send. Free-text entry
-reuses the original message. The separate paid-services menu is hidden in this
-mode; old /access and menu entry points start the new form. Existing lead approval
+The new flow is description -> urgency -> attachments -> send. Each free-text
+offer identifies the originating message. Captions from accepted attachments
+and additional text entered during urgency selection or attachment collection
+become paragraphs in the description, in arrival order. The classifier, GLPI
+and the technician card use that description. The separate paid-services menu is
+hidden in this mode. Old /access and menu entry points start the new form. Existing lead approval
 callbacks remain routed. There is no additional requester confirmation screen.
 One AI response supplies a short factual title, work category, environment and
 approval recommendation. Full original text remains GLPI content; the generated

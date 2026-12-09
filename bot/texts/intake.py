@@ -30,13 +30,41 @@ def _choose(ru: str, en: str) -> str:
 def description_prompt() -> str:
     return _choose(
         "<b>Подробно</b> опишите проблему или что нужно сделать.",
-        "Describe the problem or what needs to be done in one message:",
+        "Describe the problem or what needs to be done.",
     )
 
 
 def description_too_short() -> str:
     return _choose(
         "опишите проблему чуть подробнее", "Please describe the problem in a little more detail"
+    )
+
+
+def details_added() -> str:
+    return _choose(
+        "Дополнение сохранено в описании заявки.", "Details added to the ticket description."
+    )
+
+
+def files_added(count: int) -> str:
+    return _choose(f"📎 Вложений в заявке: {count}.", f"📎 Files in this ticket: {count}.")
+
+
+def existing_ticket_reply() -> str:
+    return _choose(
+        "Чтобы ответить по существующей заявке, откройте её в «Мои заявки» через /tickets. "
+        "Черновик новой заявки сохранён.",
+        "To reply to the existing ticket, open it in My tickets with /tickets. "
+        "Your new ticket draft is saved.",
+    )
+
+
+def attachment_prompt() -> str:
+    return _choose(
+        "Можете дописать подробности или прикрепить фото и документы. "
+        "Подписи к вложениям войдут в описание.\nКогда всё готово, нажмите «📨 Отправить заявку».",
+        "You can add details, photos or documents. Attachment captions will be included "
+        "in the description.\nWhen you’re ready, tap the send button.",
     )
 
 
@@ -148,3 +176,28 @@ def handoff_to_new(ticket_id: int, title: str, urgency: int | None) -> str:
         label = urgency_label(urgency)
         line += _choose(f", срочность {label}", f", urgency {label}")
     return line
+
+
+def handoff_notice(
+    ticket_id: int,
+    title: str,
+    urgency: int | None,
+    *,
+    description: str,
+    url: str | None,
+    intake: bool,
+) -> str:
+    """Include the requester's text in the new assignee's private notification."""
+    from . import handoff_to_new as legacy_handoff
+    from .intake_render import escaped_clip
+
+    header = handoff_to_new if intake else legacy_handoff
+    short_title = title if len(title) <= 255 else title[:254] + "…"
+    parts = [header(ticket_id, short_title, urgency)]
+    if description.strip() and description.strip() != short_title.strip():
+        label = _choose("Описание заявителя", "Requester description")
+        parts.append(f"<b>{label}</b>\n{escaped_clip(description, 2400)}")
+    if url:
+        label = _choose("Открыть в GLPI", "Open in GLPI")
+        parts.append(f'<a href="{html.escape(url, quote=True)}">{label}</a>')
+    return "\n\n".join(parts)

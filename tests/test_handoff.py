@@ -20,6 +20,7 @@ from aiogram.types import User as TgUser
 from bot import texts
 from bot.db.repo import Repo
 from bot.glpi.models import Ticket
+from bot.texts import intake as intake_texts
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "x")
 os.environ.setdefault("GLPI_API_URL", "http://127.0.0.1/apirest.php")
@@ -163,17 +164,21 @@ async def test_handoff_is_tech_only(env):
 
 async def test_pick_reassigns_and_notifies_everyone(env):
     dp, client, _repo = env
+    client.get_ticket.return_value.content = "<p>Замятие бумаги<br>Код &lt;E1&gt; &amp; E2</p>"
     bot = FakeBot()
     await dp.feed_update(bot, _dm_cb(bot, 2, TECH_ID, f"ta:hto:{TICKET}:11"))
 
     client.reassign_ticket.assert_awaited_once_with(TICKET, 11)
-    # new executor's DM: ticket number, title, urgency
+    # New executor's DM carries the ticket's plain-text description and link.
     new_tech_msgs = [t for c, t, _ in bot.sent if c == TECH2_ID]
     assert any("переназначена" in t and "Принтер" in t and "№5" in t for t in new_tech_msgs)
     assert any(texts.urgency_label(4) in t for t in new_tech_msgs)
+    assert "Замятие бумаги\nКод &lt;E1&gt; &amp; E2" in new_tech_msgs[0]
+    assert "/front/ticket.form.php?id=5" in new_tech_msgs[0]
     # requester's DM: who handles it now
     req_msgs = [t for c, t, _ in bot.sent if c == REQUESTER_ID]
     assert any("теперь ведёт Новый" in t for t in req_msgs)
+    assert all("Замятие бумаги" not in t for t in req_msgs)
     # the card was edited: history line + assignee in the header
     card_edits = [t for c, m, t in bot.edits if (c, m) == (GROUP, CARD_MSG)]
     assert any("🔄 Передано: Техник → Новый" in t for t in card_edits)
@@ -203,12 +208,67 @@ async def test_cancel_button_collapses_the_pick_message(env):
     client.reassign_ticket.assert_not_called()
 
 
-async def test_unlinked_target_is_refused(env):
+@pytest.mark.parametrize("target_id", [999, 8])
+async def test_unlinked_or_non_technician_target_is_refused(env, target_id):
     dp, client, _repo = env
     bot = FakeBot()
-    await dp.feed_update(bot, _dm_cb(bot, 2, TECH_ID, f"ta:hto:{TICKET}:999"))
+    await dp.feed_update(bot, _dm_cb(bot, 2, TECH_ID, f"ta:hto:{TICKET}:{target_id}"))
     assert texts.HANDOFF_TARGET_GONE in bot.toasts
     client.reassign_ticket.assert_not_called()
+    assert not bot.sent
+
+
+async def test_intake_handoff_shows_reviewed_requester_text(env):
+    dp, client, repo = env
+    ticket = client.get_ticket.return_value
+    ticket.name = "Заменить две клавиатуры"
+    ticket.content = "&lt;p&gt;Нужны две клавиатуры &amp;lt;USB&amp;gt;.&lt;/p&gt;"
+    ticket.itilcategories_id = 7
+    await repo.save_ticket_intake(
+        TICKET,
+        {
+            "title": ticket.name,
+            "original_description": "Старый текст",
+            "category": "hardware",
+            "category_id": 7,
+        },
+        now=1,
+    )
+    await repo.refresh_ticket_intake_snapshot(
+        TICKET,
+        expected_version=1,
+        snapshot={"title": ticket.name, "description": "Нужны две клавиатуры <USB>."},
+        now=2,
+    )
+    await repo.update_ticket_intake(
+        TICKET,
+        expected_version=2,
+        actor_tg_id=TECH_ID,
+        now=3,
+        event="routine",
+        review_state="routine",
+    )
+    bot = FakeBot()
+    await dp.feed_update(bot, _dm_cb(bot, 2, TECH_ID, f"ta:hto:{TICKET}:11"))
+    (new_tech_text,) = [t for c, t, _ in bot.sent if c == TECH2_ID]
+    assert ticket.name in new_tech_text
+    assert "Нужны две клавиатуры &lt;USB&gt;." in new_tech_text
+    assert "Старый текст" not in new_tech_text
+    assert intake_texts.urgency_label(ticket.urgency) in new_tech_text
+
+
+def test_handoff_preview_bounds_escapes_and_deduplicates(monkeypatch):
+    monkeypatch.setattr(texts, "_lang", "en")
+    title = "A < B"
+    message = intake_texts.handoff_notice(5, title, 4, description=title, url=None, intake=True)
+    assert message.count("A &lt; B") == 1
+    assert "Requester description" not in message
+    message = intake_texts.handoff_notice(
+        5, title, 4, description="😀<&" * 2000, url="https://glpi.test/?x=1&y=2", intake=True
+    )
+    assert "<b>Requester description</b>\n😀&lt;&amp;" in message
+    assert '…\n\n<a href="https://glpi.test/?x=1&amp;y=2">Open in GLPI</a>' in message
+    assert len(message.encode("utf-16-le")) // 2 < 4096
 
 
 # -- the GLPI swap itself -------------------------------------------------------

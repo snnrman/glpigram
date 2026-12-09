@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from weakref import WeakValueDictionary
 
@@ -171,13 +172,16 @@ def _attach_cancel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _offer_keyboard() -> InlineKeyboardMarkup:
+def _offer_keyboard(source: Message | None = None) -> InlineKeyboardMarkup:
     """Inline prompt shown for free text sent outside a dialog."""
+    suffix = f":{source.chat.id}:{source.message_id}" if source else ""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=texts.BTN_CREATE_TICKET, callback_data="nt:offer:yes"),
-                InlineKeyboardButton(text=texts.BTN_CANCEL, callback_data="nt:offer:no"),
+                InlineKeyboardButton(
+                    text=texts.BTN_CREATE_TICKET, callback_data=f"nt:offer:yes{suffix}"
+                ),
+                InlineKeyboardButton(text=texts.BTN_CANCEL, callback_data=f"nt:offer:no{suffix}"),
             ]
         ]
     )
@@ -351,11 +355,6 @@ def build_new_ticket_router(
             texts.NEW_CANCELLED, reply_markup=main_menu_keyboard(is_tech=link.is_tech)
         )
 
-    # Steps that wait for a button press: don't ignore typed text silently.
-    @router.message(StateFilter(NewTicket.choosing_category, NewTicket.choosing_urgency))
-    async def on_button_step_message(message: Message) -> None:
-        await message.answer(texts.USE_BUTTONS)
-
     @router.callback_query(NewTicket.choosing_category, F.data.startswith("nt:cat:"))
     async def on_category(cb: CallbackQuery, state: FSMContext) -> None:
         try:
@@ -456,59 +455,156 @@ def build_new_ticket_router(
     async def on_title_not_text(message: Message, state: FSMContext) -> None:
         await message.answer(texts.NEW_EXPECT_TEXT)
 
+    intake_steps = (NewTicket.entering_description, NewTicket.choosing_urgency, NewTicket.attaching)
+    if intake is not None:
+
+        @router.message(
+            StateFilter(*intake_steps), F.text | F.photo | F.document, notify.replied_ticket_id
+        )
+        async def on_reply_to_existing_ticket(message: Message) -> None:
+            await message.answer(intake_texts.existing_ticket_reply())
+
     @router.message(NewTicket.entering_description, F.text)
     async def on_description(message: Message, state: FSMContext) -> None:
-        if intake is not None and not _has_four_words(message.text):
-            await message.answer(intake_texts.description_too_short())
-            return
-        if not message.text.strip():
-            await message.answer(texts.NEW_EXPECT_TEXT)
-            return
-        # Keep the exact requester text for GLPI and for durable review history.
-        await state.update_data(description=message.text if intake else message.text.strip())
         if intake is not None:
+            if not message.text.strip() or message.text.strip().casefold() in intake_controls:
+                await message.answer(intake_texts.description_too_short())
+                return
+            data = await state.get_data()
+            changes = _description_update(data, message.text)
+            if not _has_four_words(changes["description"]):
+                # A saved caption can be completed in several messages. Standalone
+                # short descriptions still use the original retry behavior.
+                if data.get("description"):
+                    await state.update_data(**changes)
+                await message.answer(intake_texts.description_too_short())
+                return
+            await state.update_data(**changes)
             await state.set_state(NewTicket.choosing_urgency)
             await message.answer(
                 intake_texts.urgency_prompt(), reply_markup=_urgency_keyboard(unified=True)
             )
             return
+        if not message.text.strip():
+            await message.answer(texts.NEW_EXPECT_TEXT)
+            return
+        await state.update_data(description=message.text.strip())
         await _open_attach_step(message, state)
 
-    @router.message(NewTicket.entering_description)
-    async def on_description_not_text(message: Message, state: FSMContext) -> None:
-        await message.answer(texts.NEW_EXPECT_TEXT)
+    def _description_update(data: dict, fragment: str) -> dict:
+        # Preserve whitespace within each original message or caption.
+        original = data.get("description", "")
+        combined = f"{original}\n\n{fragment}" if original else fragment
+        return {"description": combined, "intake_result": None}
+
+    intake_controls = {
+        label.casefold()
+        for label in (
+            *texts.ATTACH_SEND_WORDS,
+            texts.BTN_CANCEL,
+            texts.BTN_SEND_TICKET,
+            texts.BTN_ATTACH_CANCEL_YES,
+            texts.BTN_ATTACH_CANCEL_NO,
+            texts.BTN_CREATE_TICKET,
+            intake_texts.urgent_confirm_label(),
+            intake_texts.urgent_decline_label(),
+            *(intake_texts.urgency_label(value) for value in (2, 3, 4, 5)),
+        )
+    }
+
+    def _is_extra_text(value: str) -> bool:
+        stripped = value.strip()
+        return bool(
+            stripped
+            and not re.match(r"^/\w+(?:@\w+)?(?:\s|$)", stripped)
+            and stripped.casefold() not in intake_controls
+        )
+
+    def _current_urgency_keyboard(data: dict) -> InlineKeyboardMarkup:
+        if data.get("intake_urgent_pending"):
+            return _urgent_confirm_keyboard(unified=True)
+        return _urgency_keyboard(unified=True)
+
+    if intake is not None:
+
+        @router.message(NewTicket.choosing_urgency, F.text)
+        async def on_extra_description(message: Message, state: FSMContext) -> None:
+            data = await state.get_data()
+            reply = texts.USE_BUTTONS
+            if _is_extra_text(message.text):
+                await state.update_data(**_description_update(data, message.text))
+                reply = intake_texts.details_added()
+            await message.answer(reply, reply_markup=_current_urgency_keyboard(data))
 
     async def _open_attach_step(message: Message, state: FSMContext) -> None:
-        await state.update_data(attachments=[])
+        if intake is None:
+            await state.update_data(attachments=[])
         await state.set_state(NewTicket.attaching)
-        await message.answer(texts.NEW_ATTACH_PROMPT, reply_markup=_attach_keyboard())
+        await message.answer(
+            intake_texts.attachment_prompt() if intake else texts.NEW_ATTACH_PROMPT,
+            reply_markup=_attach_keyboard(),
+        )
 
-    @router.message(NewTicket.attaching, F.photo | F.document)
-    async def on_attachment(message: Message, state: FSMContext) -> None:
+    attachment_steps = intake_steps if intake is not None else (NewTicket.attaching,)
+
+    @router.message(StateFilter(*attachment_steps), F.photo | F.document)
+    async def on_attachment(message: Message, state: FSMContext, raw_state: str) -> None:
+        data = await state.get_data()
+        if raw_state == NewTicket.entering_description:
+            keyboard = _cancel_keyboard()
+        elif raw_state == NewTicket.choosing_urgency:
+            keyboard = _current_urgency_keyboard(data)
+        else:
+            keyboard = _attach_keyboard()
         pending = attachments.extract(message)
-        # Every reply in this step keeps the ✅/➡️ keyboard so the dialog is
-        # always finishable — that was the bug: confirmations had no button.
         if pending is None:
-            await message.answer(texts.ATTACH_UNSUPPORTED, reply_markup=_attach_keyboard())
+            await message.answer(texts.ATTACH_UNSUPPORTED, reply_markup=keyboard)
             return
         if attachments.too_large(pending):
-            await message.answer(texts.ATTACH_TOO_LARGE, reply_markup=_attach_keyboard())
+            await message.answer(texts.ATTACH_TOO_LARGE, reply_markup=keyboard)
             return
-        data = await state.get_data()
         files = list(data.get("attachments", []))
-        if len(files) >= attachments.MAX_ATTACHMENTS:
-            await message.answer(texts.ATTACH_TOO_MANY, reply_markup=_attach_keyboard())
+        if intake is not None and any(f.get("message_id") == message.message_id for f in files):
             return
-        files.append(
-            {"file_id": pending.file_id, "filename": pending.filename, "mime": pending.mime}
-        )
+        if len(files) >= attachments.MAX_ATTACHMENTS:
+            await message.answer(texts.ATTACH_TOO_MANY, reply_markup=keyboard)
+            return
+        item = {"file_id": pending.file_id, "filename": pending.filename, "mime": pending.mime}
+        if intake is not None:
+            item["message_id"] = message.message_id
+        files.append(item)
         # An album arrives as N separate messages sharing media_group_id —
         # store every photo but confirm only once per album, not N times.
         group_id = message.media_group_id
         same_album = group_id is not None and group_id == data.get("last_album")
-        await state.update_data(attachments=files, last_album=group_id)
+        changes = {}
+        if intake is not None and message.caption and message.caption.strip():
+            changes = _description_update(data, message.caption)
+        await state.update_data(attachments=files, last_album=group_id, **changes)
+        receipt = (
+            texts.attach_added(len(files))
+            if raw_state == NewTicket.attaching
+            else intake_texts.files_added(len(files))
+        )
+        if raw_state == NewTicket.entering_description:
+            if changes and _has_four_words(changes["description"]):
+                await state.set_state(NewTicket.choosing_urgency)
+                await message.answer(
+                    receipt + "\n\n" + intake_texts.urgency_prompt(),
+                    reply_markup=_urgency_keyboard(unified=True),
+                )
+                return
+            receipt = intake_texts.description_too_short()
         if not same_album:
-            await message.answer(texts.attach_added(len(files)), reply_markup=_attach_keyboard())
+            await message.answer(receipt, reply_markup=keyboard)
+
+    @router.message(NewTicket.entering_description)
+    async def on_description_not_text(message: Message) -> None:
+        await message.answer(texts.NEW_EXPECT_TEXT)
+
+    @router.message(StateFilter(NewTicket.choosing_category, NewTicket.choosing_urgency))
+    async def on_button_step_message(message: Message) -> None:
+        await message.answer(texts.USE_BUTTONS)
 
     @router.message(NewTicket.attaching, F.text)
     async def on_attaching_text(
@@ -518,6 +614,10 @@ def build_new_ticket_router(
         if message.text.strip().casefold() in texts.ATTACH_SEND_WORDS:
             await message.answer(texts.NEW_CREATING)
             await _create_ticket(message, state, link, bot)
+            return
+        if intake is not None and _is_extra_text(message.text):
+            await state.update_data(**_description_update(await state.get_data(), message.text))
+            await message.answer(intake_texts.details_added(), reply_markup=_attach_keyboard())
             return
         await message.answer(texts.ATTACH_UNSUPPORTED, reply_markup=_attach_keyboard())
 
@@ -552,7 +652,10 @@ def build_new_ticket_router(
 
     @router.callback_query(NewTicket.attaching, F.data == "nt:attach_back")
     async def on_attach_back(cb: CallbackQuery) -> None:
-        await cb.message.edit_text(texts.NEW_ATTACH_PROMPT, reply_markup=_attach_keyboard())
+        await cb.message.edit_text(
+            intake_texts.attachment_prompt() if intake else texts.NEW_ATTACH_PROMPT,
+            reply_markup=_attach_keyboard(),
+        )
         await cb.answer()
 
     async def _create_ticket(
@@ -845,23 +948,63 @@ def build_new_ticket_router(
         await cb.answer()
 
     # --- free text outside a dialog: offer to turn it into a ticket ----------
+    def _pending_offers(data: dict) -> dict[str, str]:
+        if "intake_offers" in data:
+            return dict(data["intake_offers"])
+        # An outstanding prompt from before offers carried a source ID.
+        return {"": data["description"]} if data.get("description") else {}
+
     @router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
     async def on_free_text(message: Message, state: FSMContext) -> None:
-        # Stash the text as the ticket description and ask for confirmation.
         if not message.text.strip():
             return
-        await state.update_data(description=message.text if intake else message.text.strip())
-        await message.answer(texts.FREETEXT_OFFER, reply_markup=_offer_keyboard())
+        if intake is None:
+            await state.update_data(description=message.text.strip())
+            await message.answer(texts.FREETEXT_OFFER, reply_markup=_offer_keyboard())
+            return
+        offers = _pending_offers(await state.get_data())
+        offers[str(message.message_id)] = message.text
+        # Bound drafts for users who send messages without answering the bot.
+        offers = dict(list(offers.items())[-10:])
+        # The approval router checks description before opening a dialog in DM.
+        await state.update_data(intake_offers=offers, description=message.text)
+        await message.reply(texts.FREETEXT_OFFER, reply_markup=_offer_keyboard(message))
 
-    @router.callback_query(StateFilter(None), F.data == "nt:offer:yes")
+    def _offer_key(cb: CallbackQuery, offers: dict[str, str]) -> str | None:
+        if not isinstance(cb.message, Message) or cb.message.chat.id != cb.from_user.id:
+            return None
+        source = cb.message.reply_to_message
+        if source and (
+            not source.from_user
+            or source.from_user.id != cb.from_user.id
+            or source.chat.id != cb.message.chat.id
+        ):
+            return None
+        parts = cb.data.split(":")
+        if len(parts) == 5:
+            chat_id, source_id = parts[3:]
+            if chat_id == str(cb.message.chat.id) and (
+                source is None or source_id == str(source.message_id)
+            ):
+                return source_id
+            return None
+        # Untagged prompts can only identify text through an actual reply to
+        # the requester's original private message.
+        if source and source.text:
+            for key in (str(source.message_id), ""):
+                if offers.get(key) == source.text:
+                    return key
+        return None
+
+    @router.callback_query(StateFilter(None), F.data.regexp(r"^nt:offer:yes(?::[0-9]+:[0-9]+)?$"))
     async def on_offer_yes(cb: CallbackQuery, state: FSMContext) -> None:
         data = await state.get_data()
-        description = data.get("description")
-        if not description:
-            # Stale prompt (already handled or state reset) — nothing to do.
-            await cb.answer()
-            return
         if intake is not None:
+            offers = _pending_offers(data)
+            description = offers.get(_offer_key(cb, offers))
+            if not description:
+                await cb.answer(texts.STALE_BUTTON)
+                return
             if not _has_four_words(description):
                 await state.clear()
                 await state.set_state(NewTicket.entering_description)
@@ -870,10 +1013,14 @@ def build_new_ticket_router(
                 )
                 await cb.answer()
                 return
+            await state.set_data({"description": description})
             await state.set_state(NewTicket.choosing_urgency)
             await cb.message.edit_text(
                 intake_texts.urgency_prompt(), reply_markup=_urgency_keyboard(unified=True)
             )
+            await cb.answer()
+            return
+        if cb.data != "nt:offer:yes" or not data.get("description"):
             await cb.answer()
             return
         try:
@@ -896,9 +1043,25 @@ def build_new_ticket_router(
         )
         await cb.answer()
 
-    @router.callback_query(StateFilter(None), F.data == "nt:offer:no")
+    @router.callback_query(StateFilter(None), F.data.regexp(r"^nt:offer:no(?::[0-9]+:[0-9]+)?$"))
     async def on_offer_no(cb: CallbackQuery, state: FSMContext) -> None:
-        await state.clear()
+        offers = {}
+        if intake is not None:
+            offers = _pending_offers(await state.get_data())
+            key = _offer_key(cb, offers)
+            if key not in offers:
+                await cb.answer(texts.STALE_BUTTON)
+                return
+            del offers[key]
+        elif cb.data != "nt:offer:no":
+            await cb.answer(texts.STALE_BUTTON)
+            return
+        if offers:
+            await state.update_data(
+                intake_offers=offers, description=next(reversed(offers.values()))
+            )
+        else:
+            await state.clear()
         await cb.message.edit_text(texts.NEW_CANCELLED)
         await cb.answer()
 

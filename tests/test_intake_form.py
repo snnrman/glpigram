@@ -132,7 +132,8 @@ async def test_single_description_to_glpi_without_title_or_category_prompt(monke
 async def test_free_text_reused_without_retyping():
     h = _harness()
     await h.dp.feed_update(h.bot, _text_update(h.bot, 1, DESCRIPTION))
-    await h.dp.feed_update(h.bot, _cb_update(h.bot, 2, "nt:offer:yes"))
+    confirm = h.bot.sent[-1][1].inline_keyboard[0][0].callback_data
+    await h.dp.feed_update(h.bot, _cb_update(h.bot, 2, confirm))
     assert await h.ctx.get_state() == NewTicket.choosing_urgency
     assert (await h.ctx.get_data())["description"] == DESCRIPTION
     await h.dp.feed_update(h.bot, _cb_update(h.bot, 3, "nt:urg:2"))
@@ -165,7 +166,8 @@ async def test_confirming_short_free_text_requests_new_description():
     h = _harness()
     await h.dp.feed_update(h.bot, _text_update(h.bot, 1, "Не работает VPN"))
     assert _last_text(h.bot) == texts.FREETEXT_OFFER
-    await h.dp.feed_update(h.bot, _cb_update(h.bot, 2, "nt:offer:yes"))
+    confirm = h.bot.sent[-1][1].inline_keyboard[0][0].callback_data
+    await h.dp.feed_update(h.bot, _cb_update(h.bot, 2, confirm))
     assert _last_text(h.bot) == SHORT_DESCRIPTION_REPLY
     assert await h.ctx.get_state() == NewTicket.entering_description
     assert not (await h.ctx.get_data()).get("description")

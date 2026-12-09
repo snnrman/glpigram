@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep additional messages and attachment captions in the ticket description. Each free-text offer refers to its own message. A technician taking over a ticket receives the description in the handoff notification.
 - Requester actions recheck GLPI ownership. Reopening ticket details during a close dialog no longer waits on a lock already held by that dialog.
 - Group review cards survive a temporary Telegram send failure. Cards can link to the requester’s GLPI profile when no Telegram account is linked.
 - Resume closing a ticket after its lead refusal when GLPI temporarily fails. Opening an approval from the technician group preserves concurrent private drafts.

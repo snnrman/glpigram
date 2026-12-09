@@ -195,7 +195,8 @@ async def test_free_text_offer_uses_each_senders_workflow(pilot_env):
     env = pilot_env
     for user_id in (PILOT, OTHER):
         await _message(env, user_id, "ПК недоступен")
-        await _callback(env, user_id, "nt:offer:yes")
+        confirm = _last(env, user_id)[1].inline_keyboard[0][0].callback_data
+        await _callback(env, user_id, confirm)
     assert await _state(env, PILOT).get_state() == NewTicket.entering_description
     assert await _state(env, OTHER).get_state() == NewTicket.choosing_category
     await _message(env, PILOT, "Офисный ПК снова недоступен")

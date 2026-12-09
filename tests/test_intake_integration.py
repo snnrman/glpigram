@@ -127,11 +127,53 @@ async def test_one_text_reaches_glpi_and_sync_card_without_title_duplication(int
     assert CATEGORY_NAMES["network"] in updated
 
 
+async def test_additional_description_reaches_group_card_and_technician_detail(intake_env):
+    dp, bot, client, repo, intake, _ = intake_env
+    tech = 203
+    await repo.upsert_link(
+        tg_id=tech, glpi_users_id=9, display_name="Technician", is_tech=True, now=int(time.time())
+    )
+    initial = "Не подключается рабочий компьютер"
+    extra = "Ошибка <timeout> только при входе через VPN."
+    for update in (
+        _dm(bot, 1, REQUESTER_ID, "/new"),
+        _dm(bot, 2, REQUESTER_ID, initial),
+        _cb(bot, 3, REQUESTER_ID, "nt:urg:3"),
+        _dm(bot, 4, REQUESTER_ID, extra),
+        _cb(bot, 5, REQUESTER_ID, "nt:send"),
+    ):
+        await dp.feed_update(bot, update)
+
+    created = client.create_ticket.await_args.kwargs
+    assert created["content"] == initial + "\n\n" + extra
+    intake.classify.assert_awaited_once_with(created["content"])
+    ticket = Ticket(77, created["name"], created["content"], 1, 3, created["itilcategories_id"])
+    client.get_ticket.return_value = ticket
+    client.list_followups.return_value = []
+    client.get_ticket_assignees.return_value = []
+    group = -100123
+    sync = SyncService(
+        bot,
+        client,
+        repo,
+        tech_group_chat_id=group,
+        schedule=WorkSchedule.from_config("09:00-18:00", "1-5"),
+    )
+    assert await sync._send_new_card(ticket)
+    await dp.feed_update(bot, _cb(bot, 6, tech, "tt:open:77"))
+    for chat_id in (group, tech):
+        body = next(text for chat, text, _ in reversed(bot.sent) if chat == chat_id)
+        assert body.count(initial) == 1
+        assert body.count("Ошибка &lt;timeout&gt; только при входе через VPN.") == 1
+
+
 async def test_free_text_is_reused_by_enabled_dispatcher(intake_env):
     dp, bot, client, _, intake, _ = intake_env
     description = "Офисный ПК снова недоступен"
     await dp.feed_update(bot, _dm(bot, 1, REQUESTER_ID, description))
-    await dp.feed_update(bot, _cb(bot, 2, REQUESTER_ID, "nt:offer:yes"))
+    prompt, keyboard = bot.delivered[-1]
+    confirm = keyboard.inline_keyboard[0][0].callback_data
+    await dp.feed_update(bot, _cb(bot, 2, REQUESTER_ID, confirm, message=prompt))
     await dp.feed_update(bot, _cb(bot, 3, REQUESTER_ID, "nt:urg:4"))
     await dp.feed_update(bot, _cb(bot, 4, REQUESTER_ID, "nt:send"))
     intake.classify.assert_awaited_once_with(description)

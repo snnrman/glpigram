@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramMigrateToChat, TelegramRetryAfter
@@ -31,6 +32,15 @@ log = logging.getLogger(__name__)
 # Never sleep longer than this on a Telegram flood wait; give up instead so the
 # caller can keep the item queued and retry on its own schedule.
 _MAX_RETRY_AFTER = 60
+
+
+def replied_ticket_id(message: Message) -> int | None:
+    """Ticket number on the bot notification to which the sender replied."""
+    parent = message.reply_to_message
+    if parent is None or parent.from_user is None or not parent.from_user.is_bot:
+        return None
+    match = re.search(texts.TICKET_REF_RE, parent.text or parent.caption or "")
+    return int(match.group(1)) if match else None
 
 
 def tech_ticket_keyboard(ticket_id: int) -> InlineKeyboardMarkup:

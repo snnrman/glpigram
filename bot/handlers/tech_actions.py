@@ -40,10 +40,11 @@ from ..glpi.client import (
     GlpiDocumentRejected,
     GlpiError,
 )
+from ..glpi.models import Ticket
 from ..services import attachments, notify
 from ..services.cards import CardService
 from ..services.claude_approval import CLAUDE_POLICY_MARKER
-from ..services.intake_snapshot import refresh_intake_snapshot
+from ..services.intake_snapshot import glpi_plain_text, refresh_intake_snapshot
 from ..texts import intake as intake_texts
 from .new_ticket import main_menu_keyboard
 
@@ -374,23 +375,25 @@ def build_tech_actions_router(
         await cb.answer(texts.WAITING_TOAST, show_alert=True)
 
     # -- Handoff: reassign the ticket to another technician -----------------
-    async def _handoff_blocked(cb, ticket_id):
+    async def _handoff_ticket(cb: CallbackQuery, ticket_id: int) -> Ticket | None:
         try:
             ticket = await client.get_ticket(ticket_id)
         except GlpiError:
+            ticket = None
+        if ticket is None:
             await cb.answer(texts.GLPI_ACTION_ERROR, show_alert=True)
-            return True
+            return None
         blocked = await _intake_block_reason(ticket_id, ticket)
         if blocked:
             await cb.answer(blocked, show_alert=True)
-            return True
+            return None
         if await _ordinary_blocked(ticket_id, ticket):
             await cb.answer(texts.TECH_APPROVAL_BLOCKED, show_alert=True)
-            return True
-        if ticket is not None and ticket.status in (TICKET_STATUS_SOLVED, TICKET_STATUS_CLOSED):
+            return None
+        if ticket.status in (TICKET_STATUS_SOLVED, TICKET_STATUS_CLOSED):
             await cb.answer(texts.TICKET_ALREADY_CLOSED, show_alert=True)
-            return True
-        return False
+            return None
+        return ticket
 
     def _handoff_keyboard(ticket_id: int, techs) -> InlineKeyboardMarkup:
         rows = [
@@ -417,7 +420,7 @@ def build_tech_actions_router(
             await cb.answer(texts.CLAUDE_TAKE_BLOCKED, show_alert=True)
             return
         techs = await repo.list_techs()
-        if await _handoff_blocked(cb, ticket_id):
+        if await _handoff_ticket(cb, ticket_id) is None:
             return
         if not techs:
             await cb.answer(texts.HANDOFF_NO_TECHS, show_alert=True)
@@ -455,10 +458,11 @@ def build_tech_actions_router(
         if await _claude_blocked(ticket_id):
             await cb.answer(texts.CLAUDE_TAKE_BLOCKED, show_alert=True)
             return
-        if await _handoff_blocked(cb, ticket_id):
+        ticket = await _handoff_ticket(cb, ticket_id)
+        if ticket is None:
             return
         target = await repo.get_by_glpi(new_glpi_id) if repo is not None else None
-        if target is None:
+        if target is None or not target.is_tech:
             await cb.answer(texts.HANDOFF_TARGET_GONE, show_alert=True)
             return
         try:
@@ -471,22 +475,26 @@ def build_tech_actions_router(
             log.exception("handoff_failed ticket=%s error=%s raw=%s", ticket_id, exc, exc.raw)
             await cb.answer(texts.GLPI_ERROR, show_alert=True)
             return
-        ticket = None
-        try:
-            ticket = await client.get_ticket(ticket_id)
-        except GlpiError:
-            pass
         # New executor's DM (skip a self-handoff — the presser knows already).
         if target.tg_id != cb.from_user.id:
             intake_row = await repo.get_ticket_intake(ticket_id)
-            handoff_text = intake_texts.handoff_to_new if intake_row else texts.handoff_to_new
+            if intake_row is not None:
+                # The handoff guard just refreshed this plain-text snapshot under the action lock.
+                title = intake_row["display_title"]
+                description = intake_row["display_description"]
+            else:
+                title = ticket.name
+                description = glpi_plain_text(ticket.content.replace(CLAUDE_POLICY_MARKER, ""))
             await notify.send_text(
                 bot,
                 target.tg_id,
-                handoff_text(
+                intake_texts.handoff_notice(
                     ticket_id,
-                    ticket.name if ticket else "",
-                    ticket.urgency or None if ticket else None,
+                    title,
+                    ticket.urgency or None,
+                    description=description,
+                    url=_ticket_url(ticket_id),
+                    intake=intake_row is not None,
                 ),
             )
         # Requester's DM (bot-created tickets are tracked).
