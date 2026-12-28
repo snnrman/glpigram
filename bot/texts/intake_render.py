@@ -119,22 +119,6 @@ def render(
         "routine": "Техник: обычная заявка" if ru else "Technician: routine request",
         "approval": "Техник: направить на согласование" if ru else "Technician: send for approval",
     }[state]
-    recommendation = (
-        ("нужно согласование" if intake.get("approval_required") else "обычная заявка")
-        if ru
-        else ("approval needed" if intake.get("approval_required") else "routine request")
-    )
-    if intake.get("ai_stale"):
-        recommendation = (
-            "текст изменён, оценка устарела" if ru else "text changed; assessment outdated"
-        )
-    elif intake.get("status") == "fallback":
-        recommendation = (
-            "оценка недоступна, проверьте вручную" if ru else "unavailable; review manually"
-        )
-    metadata.append(f"🤖 {'ИИ' if ru else 'AI'}: {recommendation}")
-    if intake.get("reason") and not intake.get("ai_stale"):
-        metadata.append(escaped_clip(intake["reason"], 280))
     metadata.append(review)
     if intake.get("approval_recheck") and state == "pending":
         metadata.append(

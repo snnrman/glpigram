@@ -206,6 +206,25 @@ def test_single_text_render_keeps_literal_input_not_auto_title_and_fits_telegram
     assert "https://glpi.invalid/ticket/901" in result
 
 
+@pytest.mark.parametrize(
+    ("module", "review"),
+    [(ru, "Проверка техника: ожидается"), (en, "Technician review: pending")],
+)
+@pytest.mark.parametrize(
+    "changes", [{}, {"approval_required": True}, {"status": "fallback"}, {"ai_stale": True}]
+)
+def test_card_and_details_hide_ai_assessment_but_keep_technician_review(module, review, changes):
+    data = decision(review_state="pending", **changes)
+    ticket = dict(ticket_id=TID, title=data["title"], status=1, url=None, intake=data)
+    card = module.notify_new_ticket(**ticket, history=["Technician update"])
+    detail = module.ticket_detail(**ticket, assignee=None, followups=["Technician update"])
+    for text in (card, detail):
+        assert "🤖" not in text
+        assert data["reason"] not in text
+        assert review in text
+        assert "Technician update" in text
+
+
 async def test_first_send_and_card_rerender_keep_review_and_single_text(env):
     row = await env.repo.get_ticket_intake(TID)
     cards = CardService(env.repo, front_base="https://glpi.invalid")
@@ -230,6 +249,8 @@ async def test_first_send_and_card_rerender_keep_review_and_single_text(env):
     await cards.record_event(env.bot, TID, "Taken", status=2)
     for _, text, keyboard in env.bot.sent:
         assert decision()["title"] not in text
+        assert row["reason"] not in text
+        assert "🤖" not in text
         assert "error &lt;denied&gt; &amp; code 401." in text
         assert "tg://user?id=123" in text
         callbacks = [b.callback_data for row in keyboard.inline_keyboard for b in row]
